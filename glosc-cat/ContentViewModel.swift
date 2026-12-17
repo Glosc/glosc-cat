@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import OSLog
 import SwiftData
 import SwiftUI
 
@@ -37,6 +38,7 @@ final class ContentViewModel: ObservableObject {
     }
 
     func toggleRecording(modelContext: ModelContext) {
+        guard !isAnalyzingAudio else { return }
         errorMessage = nil
 
         if recorder.isRecording {
@@ -44,6 +46,7 @@ final class ContentViewModel: ObservableObject {
             return
         }
 
+        if samplePlayer.isPlaying { samplePlayer.stop() }
         statusMessage = L10n.tr("status.recording.listening")
 
         Task {
@@ -58,8 +61,13 @@ final class ContentViewModel: ObservableObject {
 
     func stopRecordingAndAnalyze(modelContext: ModelContext) {
         do {
-            let snapshot = try recorder.stop()
-            handleSnapshot(snapshot, modelContext: modelContext)
+            let url = try recorder.stop()
+            analyzeAudio(
+                url: url,
+                sourceLabel: L10n.tr("audio.recorded.label"),
+                isTemporaryRecording: true,
+                modelContext: modelContext
+            )
         } catch {
             errorMessage = error.localizedDescription
             statusMessage = L10n.tr("status.recording.stop_failed")
@@ -76,26 +84,19 @@ final class ContentViewModel: ObservableObject {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            do {
-                let granted = url.startAccessingSecurityScopedResource()
-                defer {
-                    if granted {
-                        url.stopAccessingSecurityScopedResource()
-                    }
-                }
-
-                let snapshot = try CatAudioAnalyzer.analyzeImportedAudio(url: url)
-                handleSnapshot(snapshot, modelContext: modelContext)
-            } catch {
-                errorMessage = L10n.tr("error.import.analysis_failed")
-                statusMessage = L10n.tr("status.import.failed")
-            }
+            analyzeAudio(url: url, modelContext: modelContext)
         case .failure:
             errorMessage = L10n.tr("error.import.no_file_selected")
         }
     }
 
-    func handleSnapshot(_ snapshot: CatAudioSnapshot, modelContext: ModelContext) {
+    private func analyzeAudio(
+        url: URL,
+        sourceLabel: String? = nil,
+        isTemporaryRecording: Bool = false,
+        modelContext: ModelContext
+    ) {
+        guard !isAnalyzingAudio, !recorder.isRecording else { return }
         errorMessage = nil
         withAnimation(.easeInOut(duration: 0.22)) {
             latestInterpretation = nil
@@ -103,33 +104,39 @@ final class ContentViewModel: ObservableObject {
         }
         statusMessage = L10n.tr("status.analysis.running")
 
-        let interpretation = CatAudioAnalyzer.interpret(snapshot)
-        saveInterpretation(interpretation, modelContext: modelContext)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-            withAnimation(.spring(response: 0.55, dampingFraction: 0.84)) {
-                self.latestInterpretation = interpretation
-                self.isAnalyzingAudio = false
+        Task {
+            defer {
+                isAnalyzingAudio = false
+                if isTemporaryRecording {
+                    do {
+                        try FileManager.default.removeItem(at: url)
+                    } catch {
+                        Logger().error("Could not remove temporary audio: \(error.localizedDescription)")
+                    }
+                }
             }
-            self.statusMessage = interpretation.confidenceNote
+            do {
+                let result = try await CatAudioAnalyzer.analyze(url: url, sourceLabel: sourceLabel)
+                saveInterpretation(result, modelContext: modelContext)
+                withAnimation(.spring(response: 0.55, dampingFraction: 0.84)) {
+                    latestInterpretation = result
+                }
+                statusMessage = result.confidenceNote
+            } catch {
+                errorMessage = (error as? AudioAnalysisError)?.errorDescription ?? L10n.tr("error.audio.conversion_failed")
+                statusMessage = L10n.tr("status.sample.analysis_failed")
+            }
         }
     }
 
     func analyzeBundledSample(_ sample: CatAudioSample, modelContext: ModelContext) {
         errorMessage = nil
-        do {
-            guard let url = sample.bundleURL else {
-                errorMessage = L10n.tr("error.sample.missing_in_bundle")
-                statusMessage = L10n.tr("status.sample.unavailable")
-                return
-            }
-
-            let snapshot = try CatAudioAnalyzer.analyzeImportedAudio(url: url)
-            handleSnapshot(snapshot, modelContext: modelContext)
-        } catch {
-            errorMessage = L10n.tr("error.sample.analysis_failed")
-            statusMessage = L10n.tr("status.sample.analysis_failed")
+        guard let url = sample.bundleURL else {
+            errorMessage = L10n.tr("error.sample.missing_in_bundle")
+            statusMessage = L10n.tr("status.sample.unavailable")
+            return
         }
+        analyzeAudio(url: url, sourceLabel: sample.analysisTitle, modelContext: modelContext)
     }
 
     func playSample(_ sample: CatAudioSample, restartIfSame: Bool = false) {
@@ -147,7 +154,8 @@ final class ContentViewModel: ObservableObject {
 
         do {
             try samplePlayer.play(sample: sample)
-            statusMessage = L10n.format("status.sample.previewing", sample.title)
+            let title = selectedMode == .catToHuman ? sample.analysisTitle : sample.title
+            statusMessage = L10n.format("status.sample.previewing", title)
         } catch {
             errorMessage = error.localizedDescription
             statusMessage = L10n.tr("status.sample.playback_failed")
@@ -163,11 +171,11 @@ final class ContentViewModel: ObservableObject {
         errorMessage = nil
 
         if speechTranscriber.isTranscribing {
-            speechTranscriber.stop()
-            statusMessage = humanText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? L10n.tr("status.transcription.empty") : L10n.tr("status.transcription.completed")
+            finishTranscription()
             return
         }
 
+        if samplePlayer.isPlaying { samplePlayer.stop() }
         statusMessage = L10n.tr("status.transcription.listening")
 
         Task {
@@ -180,9 +188,24 @@ final class ContentViewModel: ObservableObject {
         }
     }
 
+    private func finishTranscription(then action: (() -> Void)? = nil) {
+        statusMessage = L10n.tr("status.transcription.finishing")
+        speechTranscriber.finish { [weak self] text in
+            guard let self else { return }
+            humanText = text
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                statusMessage = L10n.tr("status.transcription.empty")
+                return
+            }
+            statusMessage = L10n.tr("status.transcription.completed")
+            action?()
+        }
+    }
+
     func generatePhrase(modelContext: ModelContext) {
         if speechTranscriber.isTranscribing {
-            speechTranscriber.stop()
+            finishTranscription { [weak self] in self?.generatePhrase(modelContext: modelContext) }
+            return
         }
 
         let trimmed = humanText.trimmingCharacters(in: .whitespacesAndNewlines)

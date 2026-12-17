@@ -34,17 +34,30 @@ final class glosc_catUITests: XCTestCase {
         let app = makeApp()
         app.launch()
 
-        XCTAssertTrue(app.staticTexts["说猫语"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["screen.title"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["mode.catToHuman"].exists)
         XCTAssertTrue(app.buttons["mode.humanToCat"].exists)
         XCTAssertTrue(app.buttons["record.toggle"].exists)
-        XCTAssertTrue(app.staticTexts["内置猫叫样本"].exists)
+        XCTAssertTrue(app.buttons["sample.analyze.like_you"].exists)
 
         app.buttons["mode.humanToCat"].tap()
 
         XCTAssertTrue(app.buttons["generate.catPhrase"].waitForExistence(timeout: 2))
         XCTAssertTrue(app.buttons["speechToText.toggle"].exists)
         XCTAssertTrue(app.textFields["textInput.human"].exists || app.otherElements["textInput.human"].exists)
+    }
+
+    @MainActor
+    func testBuiltInAudioProducesAResult() {
+        let app = makeApp()
+        app.launch()
+        let analyze = app.buttons["analyze.demo"]
+        XCTAssertTrue(analyze.waitForExistence(timeout: 5))
+        analyze.tap()
+        let emotion = app.staticTexts["result.emotion"]
+        XCTAssertTrue(emotion.waitForExistence(timeout: 10))
+        XCTAssertFalse(emotion.label.isEmpty)
+        XCTAssertTrue(app.buttons["record.toggle"].isEnabled)
     }
 
     @MainActor

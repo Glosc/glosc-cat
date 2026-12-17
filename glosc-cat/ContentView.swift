@@ -215,6 +215,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier(mode == .catToHuman ? "mode.catToHuman" : "mode.humanToCat")
+                .disabled(viewModel.recorder.isRecording || viewModel.isAnalyzingAudio)
             }
         }
     }
@@ -257,6 +258,7 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("record.toggle")
+                        .disabled(viewModel.isAnalyzingAudio)
                     }
                     .animation(.easeInOut(duration: 0.35), value: viewModel.recorder.isRecording)
                     .animation(.easeInOut(duration: 0.2), value: viewModel.recorder.liveLevel)
@@ -295,6 +297,7 @@ struct ContentView: View {
                             }
                         )
                         .disabled(viewModel.isAnalyzingAudio)
+                        .accessibilityIdentifier("analyze.demo")
                     }
 
                     if viewModel.isAnalyzingAudio {
@@ -308,6 +311,7 @@ struct ContentView: View {
             }
 
             sampleLibrarySection
+                .disabled(viewModel.recorder.isRecording || viewModel.isAnalyzingAudio)
         }
     }
 
@@ -381,6 +385,7 @@ struct ContentView: View {
                                 .lineLimit(3, reservesSpace: true)
                                 .font(.system(size: 16, weight: .medium, design: .rounded))
                                 .accessibilityIdentifier("textInput.human")
+                                .disabled(viewModel.speechTranscriber.isFinalizing)
 
                             Button {
                                 viewModel.toggleSpeechTranscription()
@@ -409,6 +414,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("speechToText.toggle")
+                            .disabled(viewModel.speechTranscriber.isFinalizing)
                         }
                         .padding(16)
                         .background(
@@ -467,6 +473,7 @@ struct ContentView: View {
                         action: { viewModel.generatePhrase(modelContext: modelContext) }
                     )
                     .accessibilityIdentifier("generate.catPhrase")
+                    .disabled(viewModel.speechTranscriber.isFinalizing)
                 }
             }
 
@@ -635,15 +642,15 @@ struct ContentView: View {
                     HStack(spacing: 12) {
                         ForEach(CatAudioSample.builtIn) { sample in
                             VStack(alignment: .leading, spacing: 10) {
-                                Text(sample.title)
+                                Text(sample.analysisTitle)
                                     .font(.system(size: 16, weight: .bold, design: .rounded))
                                     .foregroundStyle(AppPalette.ink)
 
-                                Text(sample.intent)
+                                Text(sample.semanticEmotion)
                                     .font(.system(size: 12, weight: .bold, design: .rounded))
                                     .foregroundStyle(AppPalette.coral)
 
-                                Text(sample.detail)
+                                Text(sample.semanticExplanation)
                                     .font(.system(size: 13, weight: .medium, design: .rounded))
                                     .foregroundStyle(AppPalette.ink.opacity(0.72))
                                     .lineSpacing(2)
@@ -692,6 +699,7 @@ struct ContentView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .foregroundStyle(AppPalette.white)
+                                    .accessibilityIdentifier("sample.analyze.\(sample.id)")
                                 }
                             }
                             .frame(width: 240, alignment: .leading)

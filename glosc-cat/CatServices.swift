@@ -8,44 +8,43 @@
 import AVFoundation
 import Combine
 import Foundation
+import OSLog
 import Speech
 
-enum CatAudioAnalyzer {
-    private static var cachedReferenceSignatures: [String: CatAudioSignature] = [:]
-
-    static func analyzeImportedAudio(url: URL) throws -> CatAudioSnapshot {
-        let fileValues = try url.resourceValues(forKeys: [.fileSizeKey, .localizedNameKey])
-        let sourceLabel = fileValues.localizedName ?? L10n.tr("audio.imported.label")
-
+nonisolated enum CatAudioAnalyzer {
+    private static let references: [(CatAudioSample, CatAudioSignature)] = CatAudioSample.builtIn.compactMap { sample in
+        guard let url = sample.bundleURL else { return nil }
         do {
-            return try analyzeAudioFile(url: url, sourceLabel: sourceLabel)
+            let snapshot = try CatAudioFeatures.extract(url: url, sourceLabel: sample.analysisTitle)
+            return (sample, snapshot.signature)
         } catch {
-            let player = try AVAudioPlayer(contentsOf: url)
-            let duration = max(player.duration, 0.4)
-            let fileSize = Double(fileValues.fileSize ?? 32_000)
-            let bytesPerSecond = fileSize / duration
-            let averageIntensity = clamp(sqrt(bytesPerSecond / 72_000), lower: 0.08, upper: 0.92)
-            let peakIntensity = clamp(averageIntensity + 0.16, lower: 0.18, upper: 1.0)
-            let activityScore = clamp((0.75 / duration) + (averageIntensity * 0.55), lower: 0.1, upper: 1.0)
-
-            return CatAudioSnapshot(
-                duration: duration,
-                averageIntensity: averageIntensity,
-                peakIntensity: peakIntensity,
-                activityScore: activityScore,
-                zeroCrossingRate: clamp(averageIntensity * 0.48, lower: 0.08, upper: 0.46),
-                silenceRatio: clamp(0.46 - averageIntensity * 0.32, lower: 0.08, upper: 0.58),
-                sourceLabel: sourceLabel
-            )
+            Logger().error("Skipping audio reference \(sample.id): \(error.localizedDescription)")
+            return nil
         }
     }
 
-    static func analyzeRecordedAudio(url: URL, fallbackDuration: TimeInterval, meterSamples: [Float], sourceLabel: String) -> CatAudioSnapshot {
-        if let snapshot = try? analyzeAudioFile(url: url, sourceLabel: sourceLabel) {
-            return snapshot
+    @concurrent
+    static func analyze(url: URL, sourceLabel: String?) async throws -> CatInterpretation {
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        let label = sourceLabel ?? url.lastPathComponent
+        let detected = CatSoundDetector.detect(in: url)
+        let snapshot = try CatAudioFeatures.extract(
+            url: url, sourceLabel: label, selectedFrames: detected?.isEmpty == false ? detected : nil
+        )
+        let result = interpret(snapshot)
+        if detected?.isEmpty == true {
+            // The system model has no cat-hiss label. Keep strong local hiss matches.
+            guard let match = result.matchedSample,
+                  match.similarity >= (match.sampleID == "go_away" ? 0.84 : 0.94) else {
+                throw AudioAnalysisError.unclear
+            }
         }
+        return result
+    }
 
-        return analyzeMeterSamples(duration: fallbackDuration, meterSamples: meterSamples, sourceLabel: sourceLabel)
+    static func isDistinctMatch(best: Double, runnerUp: Double) -> Bool {
+        best >= 0.76 && best - runnerUp >= 0.045
     }
 
     static func interpret(_ snapshot: CatAudioSnapshot) -> CatInterpretation {
@@ -53,7 +52,7 @@ enum CatAudioAnalyzer {
 
         if let bestMatch = rankedMatches.first,
            let sample = CatAudioSample.builtIn.first(where: { $0.id == bestMatch.sampleID }),
-           bestMatch.similarity >= 0.58 {
+           isDistinctMatch(best: bestMatch.similarity, runnerUp: rankedMatches.dropFirst().first?.similarity ?? 0) {
             let similarityText = Int((bestMatch.similarity * 100).rounded())
 
             return CatInterpretation(
@@ -61,7 +60,7 @@ enum CatAudioAnalyzer {
                 need: sample.semanticNeed,
                 explanation: L10n.format(
                     "analysis.match.explanation",
-                    sample.title,
+                    sample.analysisTitle,
                     similarityText,
                     bestMatch.comparisonSummary,
                     sample.semanticExplanation
@@ -74,44 +73,15 @@ enum CatAudioAnalyzer {
             )
         }
 
-        return interpretHeuristically(snapshot, bestMatch: rankedMatches.first)
+        return interpretHeuristically(snapshot)
     }
 
-    private static func analyzeMeterSamples(duration: TimeInterval, meterSamples: [Float], sourceLabel: String) -> CatAudioSnapshot {
-        let normalized = meterSamples.map(normalizedLevel(from:))
-        let averageIntensity = clamp(normalized.average, lower: 0.05, upper: 0.95)
-        let peakIntensity = clamp(normalized.max() ?? averageIntensity, lower: 0.1, upper: 1.0)
-        let deltas = zip(normalized, normalized.dropFirst()).map { abs($0 - $1) }
-        let activityScore = clamp(deltas.average * 4.6, lower: 0.08, upper: 1.0)
-        let zeroCrossings = zip(normalized, normalized.dropFirst()).filter {
-            ($0 < 0.18 && $1 > 0.18) || ($0 > 0.18 && $1 < 0.18)
-        }.count
-        let zeroCrossingRate = clamp(Double(zeroCrossings) / Double(max(normalized.count, 1)) * 3.4, lower: 0.04, upper: 0.9)
-        let silenceRatio = clamp(Double(normalized.filter { $0 < 0.1 }.count) / Double(max(normalized.count, 1)), lower: 0.04, upper: 0.95)
-
-        return CatAudioSnapshot(
-            duration: max(duration, 0.4),
-            averageIntensity: averageIntensity,
-            peakIntensity: peakIntensity,
-            activityScore: activityScore,
-            zeroCrossingRate: zeroCrossingRate,
-            silenceRatio: silenceRatio,
-            sourceLabel: sourceLabel
-        )
-    }
-
-    private static func interpretHeuristically(_ snapshot: CatAudioSnapshot, bestMatch: CatSemanticMatch?) -> CatInterpretation {
+    private static func interpretHeuristically(_ snapshot: CatAudioSnapshot) -> CatInterpretation {
         let duration = snapshot.duration
         let intensity = snapshot.averageIntensity
         let peak = snapshot.peakIntensity
         let activity = snapshot.activityScore
-        let analysisSummary: String
-
-        if let bestMatch {
-            analysisSummary = L10n.format("analysis.heuristic.partial_match.summary", bestMatch.sampleTitle)
-        } else {
-            analysisSummary = L10n.tr("analysis.heuristic.no_match.summary")
-        }
+        let analysisSummary = L10n.tr("analysis.heuristic.no_match.summary")
 
         if duration < 0.9 && peak > 0.72 {
             return CatInterpretation(
@@ -178,140 +148,26 @@ enum CatAudioAnalyzer {
     }
 
     private static func rankedSemanticMatches(for snapshot: CatAudioSnapshot) -> [CatSemanticMatch] {
-        CatAudioSample.builtIn
-            .map { sample in
-                let signature = referenceSignature(for: sample)
+        guard !snapshot.spectrum.isEmpty else { return [] }
+        return references
+            .map { sample, signature in
                 let similarity = snapshot.signature.similarity(to: signature)
 
                 return CatSemanticMatch(
                     sampleID: sample.id,
-                    sampleTitle: sample.title,
-                    sampleIntent: sample.intent,
+                    sampleTitle: sample.analysisTitle,
+                    sampleIntent: sample.semanticNeed,
                     similarity: similarity,
-                    comparisonSummary: comparisonSummary(for: snapshot.signature, against: signature, sampleTitle: sample.title)
+                    comparisonSummary: comparisonSummary(for: snapshot.signature, against: signature, sampleTitle: sample.analysisTitle)
                 )
             }
             .sorted { $0.similarity > $1.similarity }
     }
 
-    private static func referenceSignature(for sample: CatAudioSample) -> CatAudioSignature {
-        if let cachedSignature = cachedReferenceSignatures[sample.id] {
-            return cachedSignature
-        }
-
-        guard let url = sample.bundleURL,
-              let snapshot = try? analyzeAudioFile(url: url, sourceLabel: sample.title) else {
-            cachedReferenceSignatures[sample.id] = sample.referenceSignature
-            return sample.referenceSignature
-        }
-
-        cachedReferenceSignatures[sample.id] = snapshot.signature
-        return snapshot.signature
-    }
-
-    private static func analyzeAudioFile(url: URL, sourceLabel: String) throws -> CatAudioSnapshot {
-        let audioFile = try AVAudioFile(forReading: url)
-        let inputFormat = audioFile.processingFormat
-        let inputFrameCount = AVAudioFrameCount(audioFile.length)
-
-        guard inputFrameCount > 0 else {
-            throw AudioAnalysisError.emptyAudio
-        }
-
-        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: inputFrameCount) else {
-            throw AudioAnalysisError.bufferCreationFailed
-        }
-
-        try audioFile.read(into: inputBuffer)
-
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: inputFormat.sampleRate,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw AudioAnalysisError.converterCreationFailed
-        }
-
-        let estimatedFrameCount = Double(max(inputBuffer.frameLength, 1)) * (targetFormat.sampleRate / inputFormat.sampleRate)
-        let outputFrameCapacity = AVAudioFrameCount(estimatedFrameCount.rounded(.up)) + 32
-
-        guard let outputBuffer = AVAudioPCMBuffer(
-            pcmFormat: targetFormat,
-            frameCapacity: outputFrameCapacity
-        ) else {
-            throw AudioAnalysisError.bufferCreationFailed
-        }
-
-        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            throw AudioAnalysisError.converterCreationFailed
-        }
-
-        var conversionError: NSError?
-        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
-            outStatus.pointee = .haveData
-            return inputBuffer
-        }
-
-        guard status != .error, conversionError == nil else {
-            throw conversionError ?? AudioAnalysisError.conversionFailed
-        }
-
-        guard let channelData = outputBuffer.floatChannelData else {
-            throw AudioAnalysisError.channelDataMissing
-        }
-
-        let frameLength = Int(outputBuffer.frameLength)
-        guard frameLength > 0 else {
-            throw AudioAnalysisError.emptyAudio
-        }
-
-        let samples = Array(UnsafeBufferPointer(start: channelData[0], count: frameLength))
-        return analyzePCM(samples: samples, sampleRate: targetFormat.sampleRate, sourceLabel: sourceLabel)
-    }
-
-    private static func analyzePCM(samples: [Float], sampleRate: Double, sourceLabel: String) -> CatAudioSnapshot {
-        let safeSamples = samples.map { min(max(Double($0), -1), 1) }
-        let absoluteSamples = safeSamples.map(abs)
-        let duration = max(Double(safeSamples.count) / sampleRate, 0.4)
-        let rms = sqrt(absoluteSamples.map { $0 * $0 }.average)
-        let peak = absoluteSamples.max() ?? rms
-        let windowSize = max(512, Int(sampleRate / 24))
-
-        let envelope = stride(from: 0, to: absoluteSamples.count, by: windowSize).map { start in
-            let end = min(start + windowSize, absoluteSamples.count)
-            return Array(absoluteSamples[start..<end]).average
-        }
-        let envelopeDeltas = zip(envelope, envelope.dropFirst()).map { abs($0 - $1) }
-        var crossings = 0
-        if safeSamples.count > 1 {
-            for index in 1..<safeSamples.count {
-                let previous = safeSamples[index - 1]
-                let current = safeSamples[index]
-                if (previous >= 0 && current < 0) || (previous < 0 && current >= 0) {
-                    crossings += 1
-                }
-            }
-        }
-        let silenceThreshold = max(rms * 0.32, 0.015)
-        let silenceRatio = Double(absoluteSamples.filter { $0 < silenceThreshold }.count) / Double(max(absoluteSamples.count, 1))
-
-        return CatAudioSnapshot(
-            duration: duration,
-            averageIntensity: clamp(rms * 4.2, lower: 0.05, upper: 0.98),
-            peakIntensity: clamp(peak * 1.08, lower: 0.08, upper: 1.0),
-            activityScore: clamp(envelopeDeltas.average * 7.5, lower: 0.05, upper: 1.0),
-            zeroCrossingRate: clamp(Double(crossings) / Double(max(safeSamples.count, 1)) * 18.0, lower: 0.02, upper: 1.0),
-            silenceRatio: clamp(silenceRatio, lower: 0.01, upper: 0.98),
-            sourceLabel: sourceLabel
-        )
-    }
-
     private static func comparisonSummary(for lhs: CatAudioSignature, against rhs: CatAudioSignature, sampleTitle: String) -> String {
         let dimensions: [(String, Double)] = [
             (L10n.tr("analysis.dimension.duration"), min(abs(lhs.duration - rhs.duration) / max(max(lhs.duration, rhs.duration), 0.6), 1)),
-            (L10n.tr("analysis.dimension.average_intensity"), abs(lhs.averageIntensity - rhs.averageIntensity)),
-            (L10n.tr("analysis.dimension.peak_intensity"), abs(lhs.peakIntensity - rhs.peakIntensity)),
+            (L10n.tr("analysis.dimension.spectrum"), lhs.spectrumDistance(to: rhs)),
             (L10n.tr("analysis.dimension.rhythm"), abs(lhs.activityScore - rhs.activityScore)),
             (L10n.tr("analysis.dimension.texture"), abs(lhs.zeroCrossingRate - rhs.zeroCrossingRate)),
             (L10n.tr("analysis.dimension.pause_ratio"), abs(lhs.silenceRatio - rhs.silenceRatio))
@@ -323,38 +179,12 @@ enum CatAudioAnalyzer {
 
     private static func confidenceNote(for similarity: Double) -> String {
         switch similarity {
-        case 0.82...:
+        case 0.92...:
             return L10n.tr("analysis.confidence.high")
-        case 0.7..<0.82:
+        case 0.84..<0.92:
             return L10n.tr("analysis.confidence.medium")
         default:
             return L10n.tr("analysis.confidence.low")
-        }
-    }
-
-    private static func normalizedLevel(from decibel: Float) -> Double {
-        let clamped = min(max(decibel, -80), 0)
-        return pow(10, Double(clamped) / 20)
-    }
-
-    private static func clamp(_ value: Double, lower: Double, upper: Double) -> Double {
-        min(max(value, lower), upper)
-    }
-
-    private enum AudioAnalysisError: LocalizedError {
-        case emptyAudio
-        case bufferCreationFailed
-        case converterCreationFailed
-        case conversionFailed
-        case channelDataMissing
-
-        var errorDescription: String? {
-            switch self {
-            case .emptyAudio:
-                return L10n.tr("error.audio.too_short")
-            case .bufferCreationFailed, .converterCreationFailed, .conversionFailed, .channelDataMissing:
-                return L10n.tr("error.audio.conversion_failed")
-            }
         }
     }
 }
@@ -407,11 +237,9 @@ final class CatAudioRecorder: NSObject, ObservableObject {
 
     private var recorder: AVAudioRecorder?
     private var meterTimer: Timer?
-    private var meterSamples: [Float] = []
-    private var startedAt: Date?
 
     func start() async throws {
-        guard await requestPermission() else {
+        guard await AVAudioApplication.requestRecordPermission() else {
             throw RecorderError.permissionDenied
         }
 
@@ -433,9 +261,6 @@ final class CatAudioRecorder: NSObject, ObservableObject {
         recorder.isMeteringEnabled = true
         recorder.prepareToRecord()
 
-        meterSamples = []
-        startedAt = .now
-
         guard recorder.record() else {
             throw RecorderError.startFailed
         }
@@ -445,7 +270,7 @@ final class CatAudioRecorder: NSObject, ObservableObject {
         startMetering()
     }
 
-    func stop() throws -> CatAudioSnapshot {
+    func stop() throws -> URL {
         guard let recorder else {
             throw RecorderError.noActiveRecording
         }
@@ -454,40 +279,22 @@ final class CatAudioRecorder: NSObject, ObservableObject {
         stopMetering()
         isRecording = false
 
-        let duration = Date().timeIntervalSince(startedAt ?? .now)
-        let snapshot = CatAudioAnalyzer.analyzeRecordedAudio(
-            url: recorder.url,
-            fallbackDuration: duration,
-            meterSamples: meterSamples,
-            sourceLabel: L10n.tr("audio.recorded.label")
-        )
-
         self.recorder = nil
-        startedAt = nil
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
-        return snapshot
+        return recorder.url
     }
 
     private func startMetering() {
         stopMetering()
         meterTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-            guard let self, let recorder = self.recorder, self.isRecording else { return }
-            recorder.updateMeters()
-            let power = recorder.averagePower(forChannel: 0)
-            self.meterSamples.append(power)
-            let normalizedLevel = pow(10, Double(min(max(power, -80), 0)) / 20)
-            let liveSnapshot = CatAudioSnapshot(
-                duration: 1,
-                averageIntensity: max(0.08, normalizedLevel),
-                peakIntensity: max(0.12, normalizedLevel),
-                activityScore: 0.12,
-                zeroCrossingRate: 0.16,
-                silenceRatio: 0.22,
-                sourceLabel: "live"
-            )
-            self.liveLevel = liveSnapshot.averageIntensity
+            Task { @MainActor [weak self] in
+                guard let self, let recorder = self.recorder, self.isRecording else { return }
+                recorder.updateMeters()
+                let power = recorder.averagePower(forChannel: 0)
+                self.liveLevel = max(0.08, pow(10, Double(min(max(power, -80), 0)) / 20))
+            }
         }
     }
 
@@ -495,25 +302,6 @@ final class CatAudioRecorder: NSObject, ObservableObject {
         meterTimer?.invalidate()
         meterTimer = nil
         liveLevel = 0.08
-    }
-
-    private func requestPermission() async -> Bool {
-        let session = AVAudioSession.sharedInstance()
-
-        switch session.recordPermission {
-        case .granted:
-            return true
-        case .denied:
-            return false
-        case .undetermined:
-            return await withCheckedContinuation { continuation in
-                session.requestRecordPermission { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
-        @unknown default:
-            return false
-        }
     }
 
     enum RecorderError: LocalizedError {
@@ -537,6 +325,7 @@ final class CatAudioRecorder: NSObject, ObservableObject {
 @MainActor
 final class HumanSpeechTranscriber: NSObject, ObservableObject {
     @Published private(set) var isTranscribing = false
+    @Published private(set) var isFinalizing = false
     @Published private(set) var transcript = ""
 
     private let audioEngine = AVAudioEngine()
@@ -545,6 +334,14 @@ final class HumanSpeechTranscriber: NSObject, ObservableObject {
     }
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var sessionID: UUID?
+    private var onFinish: ((String) -> Void)?
+    private var timeout: Task<Void, Never>?
+
+    static func recognitionHints(for language: AppLanguage) -> [String] {
+        guard language == .simplifiedChinese else { return [] }
+        return CatAudioSample.builtIn.flatMap(\.keywords).filter { $0.count > 1 }
+    }
 
     func start() async throws {
         guard let recognizer else {
@@ -559,7 +356,7 @@ final class HumanSpeechTranscriber: NSObject, ObservableObject {
             throw TranscriberError.speechPermissionDenied
         }
 
-        guard await requestMicrophonePermission() else {
+        guard await AVAudioApplication.requestRecordPermission() else {
             throw TranscriberError.microphonePermissionDenied
         }
 
@@ -572,56 +369,84 @@ final class HumanSpeechTranscriber: NSObject, ObservableObject {
         transcript = ""
 
         let request = SFSpeechAudioBufferRecognitionRequest()
+        request.taskHint = .dictation
+        request.contextualStrings = Self.recognitionHints(for: AppLocalizationSupport.currentLanguage)
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = false
         recognitionRequest = request
 
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.recognitionRequest?.append(buffer)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            stop()
+            throw TranscriberError.temporarilyUnavailable
+        }
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
         }
 
         audioEngine.prepare()
-        try audioEngine.start()
+        do {
+            try audioEngine.start()
+        } catch {
+            stop()
+            throw error
+        }
+        let id = UUID()
+        sessionID = id
         isTranscribing = true
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self else { return }
-
-            if let result {
-                Task { @MainActor in
-                    self.transcript = result.bestTranscription.formattedString
-                }
-
-                if result.isFinal {
-                    Task { @MainActor in
-                        self.stop()
-                    }
-                }
-            }
-
-            if error != nil {
-                Task { @MainActor in
-                    self.stop()
-                }
+            let text = result?.bestTranscription.formattedString
+            let finished = result?.isFinal == true || error != nil
+            Task { @MainActor [weak self] in
+                guard let self, sessionID == id else { return }
+                if let text, !text.isEmpty { transcript = text }
+                if finished { completeRecognition() }
             }
         }
     }
 
+    // Finish input without cancelling the recognizer's final correction.
+    func finish(_ completion: @escaping (String) -> Void) {
+        guard let id = sessionID, !isFinalizing else { return }
+        isFinalizing = true
+        onFinish = completion
+        endInput()
+        timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self, sessionID == id else { return }
+            completeRecognition()
+        }
+    }
+
+    private func completeRecognition() {
+        let completion = onFinish
+        stop()
+        completion?(transcript)
+    }
+
     func stop() {
+        sessionID = nil
+        timeout?.cancel()
+        timeout = nil
+        onFinish = nil
+        endInput()
         recognitionTask?.cancel()
         recognitionTask = nil
+        isTranscribing = false
+        isFinalizing = false
+    }
 
+    private func endInput() {
+        guard let recognitionRequest else { return }
         if audioEngine.isRunning {
             audioEngine.stop()
         }
 
         audioEngine.inputNode.removeTap(onBus: 0)
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
-        isTranscribing = false
+        recognitionRequest.endAudio()
+        self.recognitionRequest = nil
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -636,25 +461,6 @@ final class HumanSpeechTranscriber: NSObject, ObservableObject {
             return await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { status in
                     continuation.resume(returning: status == .authorized)
-                }
-            }
-        @unknown default:
-            return false
-        }
-    }
-
-    private func requestMicrophonePermission() async -> Bool {
-        let session = AVAudioSession.sharedInstance()
-
-        switch session.recordPermission {
-        case .granted:
-            return true
-        case .denied:
-            return false
-        case .undetermined:
-            return await withCheckedContinuation { continuation in
-                session.requestRecordPermission { granted in
-                    continuation.resume(returning: granted)
                 }
             }
         @unknown default:
@@ -806,12 +612,5 @@ extension CatSpeechPlayer: AVSpeechSynthesizerDelegate {
         Task { @MainActor in
             isSpeaking = false
         }
-    }
-}
-
-private extension Collection where Element == Double {
-    var average: Double {
-        guard !isEmpty else { return 0 }
-        return reduce(0, +) / Double(count)
     }
 }

@@ -68,7 +68,7 @@ enum CatTone: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-struct CatAudioSnapshot: Equatable {
+nonisolated struct CatAudioSnapshot: Equatable, Sendable {
     let duration: TimeInterval
     let averageIntensity: Double
     let peakIntensity: Double
@@ -76,6 +76,7 @@ struct CatAudioSnapshot: Equatable {
     let zeroCrossingRate: Double
     let silenceRatio: Double
     let sourceLabel: String
+    let spectrum: [Double]
 
     init(
         duration: TimeInterval,
@@ -84,7 +85,8 @@ struct CatAudioSnapshot: Equatable {
         activityScore: Double,
         zeroCrossingRate: Double = 0.2,
         silenceRatio: Double = 0.2,
-        sourceLabel: String
+        sourceLabel: String,
+        spectrum: [Double] = []
     ) {
         self.duration = duration
         self.averageIntensity = averageIntensity
@@ -93,50 +95,53 @@ struct CatAudioSnapshot: Equatable {
         self.zeroCrossingRate = zeroCrossingRate
         self.silenceRatio = silenceRatio
         self.sourceLabel = sourceLabel
+        self.spectrum = spectrum
     }
 
     var signature: CatAudioSignature {
         CatAudioSignature(
             duration: duration,
-            averageIntensity: averageIntensity,
-            peakIntensity: peakIntensity,
             activityScore: activityScore,
             zeroCrossingRate: zeroCrossingRate,
-            silenceRatio: silenceRatio
+            silenceRatio: silenceRatio,
+            spectrum: spectrum
         )
     }
 }
 
-struct CatAudioSignature: Equatable {
+nonisolated struct CatAudioSignature: Equatable, Sendable {
     let duration: TimeInterval
-    let averageIntensity: Double
-    let peakIntensity: Double
     let activityScore: Double
     let zeroCrossingRate: Double
     let silenceRatio: Double
+    let spectrum: [Double]
+
+    func spectrumDistance(to other: CatAudioSignature) -> Double {
+        guard !spectrum.isEmpty, spectrum.count == other.spectrum.count else { return 1 }
+        // Hellinger distance between per-band energy distributions, independent of gain.
+        let overlap = zip(spectrum, other.spectrum).reduce(0.0) { $0 + sqrt($1.0 * $1.1) }
+        return sqrt(max(0, 1 - overlap))
+    }
 
     func similarity(to other: CatAudioSignature) -> Double {
         let durationScale = max(max(duration, other.duration), 0.6)
         let durationDistance = min(abs(duration - other.duration) / durationScale, 1)
-        let averageDistance = abs(averageIntensity - other.averageIntensity)
-        let peakDistance = abs(peakIntensity - other.peakIntensity)
         let activityDistance = abs(activityScore - other.activityScore)
         let zeroCrossingDistance = abs(zeroCrossingRate - other.zeroCrossingRate)
         let silenceDistance = abs(silenceRatio - other.silenceRatio)
 
         let weightedDistance =
-            (durationDistance * 0.2) +
-            (averageDistance * 0.18) +
-            (peakDistance * 0.18) +
-            (activityDistance * 0.18) +
-            (zeroCrossingDistance * 0.16) +
-            (silenceDistance * 0.1)
+            (spectrumDistance(to: other) * 0.56) +
+            (durationDistance * 0.18) +
+            (activityDistance * 0.10) +
+            (zeroCrossingDistance * 0.08) +
+            (silenceDistance * 0.08)
 
         return max(0, 1 - weightedDistance)
     }
 }
 
-struct CatSemanticMatch: Equatable {
+nonisolated struct CatSemanticMatch: Equatable, Sendable {
     let sampleID: String
     let sampleTitle: String
     let sampleIntent: String
@@ -144,7 +149,7 @@ struct CatSemanticMatch: Equatable {
     let comparisonSummary: String
 }
 
-struct CatInterpretation: Equatable {
+nonisolated struct CatInterpretation: Equatable, Sendable {
     let emotion: String
     let need: String
     let explanation: String

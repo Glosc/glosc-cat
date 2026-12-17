@@ -30,6 +30,8 @@
 - `glosc-cat/ContentView.swift` — current main screen and UI orchestration.
 - `glosc-cat/AppModels.swift` — enums, domain structs, SwiftData models.
 - `glosc-cat/CatServices.swift` — analysis, recording, transcription, playback services.
+- `glosc-cat/CatSoundDetector.swift` — local SoundAnalysis classification and candidate windows.
+- `glosc-cat/CatAudioFeatures.swift` — PCM quality checks and spectral features for recordings and references.
 - `glosc-cat/CatAudioSamples.swift` — built-in sample metadata and matching helpers.
 
 ## Repository Assessment
